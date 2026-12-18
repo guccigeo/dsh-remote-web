@@ -81,17 +81,17 @@ http://<你的服务器IP>:17933/?token=<你的令牌>
 和常见的「内网服务 + 反向隧道」面板是同一套路，只是多了一个**代理**。代理存在的两个理由：
 
 1. **DSH 故意不允许 `--host 0.0.0.0`**（启动时硬拒绝，理由是把 RCE 暴露到网络），`/api` 还有 Host/Origin 栅栏防 DNS rebinding。代理不绕过这些设计，而是把 Host/Origin 规范成 loopback 权威，由代理自己承担对外鉴权。
-2. **`dsh web` 打印的 `?token=` 是进程级的**，每次重启 DSH 就换，做不了手机书签。DSH 的浏览器会话 cookie 用的是 `~/.dsh/.credentials.yaml` 里**持久化**的签名密钥，代理读该密钥自行签发 cookie，所以对手机而言令牌是**长期稳定**的。
+2. **`dsh web` 打印的 `?token=` 是进程级的**，每次重启 DSH 就换，做不了手机书签。DSH 的浏览器会话 cookie 用的是 `~/.dsh/.credentials.yaml` 里**持久化**的签名密钥，代理读该密钥自行签发 cookie，所以对手机而言令牌是**长期稳定**的。新版 DSH（`0.3.0+`）改成「Connect to this Host」配对登录页、cookie 格式升级为 v2；代理同时支持 v1（旧版）和 v2（新版），按端口探测结果自动选择认证格式。
 
 ### 上游端口是自动发现的（DSH 重启会换端口）
 
 **DSH 的 Web 端口是动态的** —— 实测重启后从 `19387` 变成 `3080`。所以代理不写死它：
 
 1. 先试配置里的 `upstream`，再试环境变量 `DSH_WEB_URL`（从 DSH 的终端里启动代理时能拿到）；
-2. 都不通就扫本机处于 LISTEN 的端口 + 常见端口，用 DSH 的特征响应认出来（`401` + `dsh web authentication required`）；
-3. 切到新端口时**自动重签 cookie**（cookie 名与内容都绑定上游 authority），所以 DSH 换端口后手机侧不用做任何事。
+2. 都不通就扫本机处于 LISTEN 的端口 + 常见端口，用 DSH 的未鉴权特征响应认出来：旧版是 `401` + `dsh web authentication required`，`0.3.0+` 是 `401` + HTML 配对登录页（内含 `authenticationTitle` / 「Connect to this Host」）；
+3. 切到新端口时**自动按对应版本重签 cookie**（cookie 名与内容都绑定上游 authority 和认证版本），所以 DSH 换端口后手机侧不用做任何事。
 
-配置里的 `upstream` 只是个「优先试它」的提示，写错也会自愈。日志里能看到 `upstream 切换为 127.0.0.1:xxxx`。
+配置里的 `upstream` 只是个「优先试它」的提示，写错也会自愈。日志里能看到 `upstream 切换为 127.0.0.1:xxxx [认证 v2]`。
 
 > ⚠️ **代理与隧道必须是独立进程**：如果从 DSH 的终端里启动，它们会变成 DSH 的子进程，**DSH 一重启就被连带杀掉**（本项目的 start-all.bat / 登录自启 VBS / launchd 都是独立启动，不受影响）。
 
@@ -225,7 +225,7 @@ chmod +x mac/*.sh
 | **重启 DSH 后远程打不开** | **两个独立原因，按顺序查**：① DSH 换了 Web 端口 —— 代理会自动发现，看日志有没有 `upstream 切换为 …`；② **代理/隧道本身被连带杀掉了**（从 DSH 终端启动的话它们就是 DSH 的子进程）→ `Test-NetConnection 127.0.0.1 -Port 19390` 为 False = 代理没了，跑 `start-all.bat`；服务器上 `ss -ltn \| grep 17933` 没有 = 隧道没了。独立启动器（登录自启 VBS / launchd）不受 DSH 重启影响 |
 | 公网连接被**拒绝**（不是超时） | 服务器上没有监听者 = 隧道断了 → 重启隧道。区别于「超时」（那是安全组 / VPN 的问题） |
 | 手机 401 | 令牌不对，或 Cookie 过期 → 用带 `?token=` 的地址重新访问一次 |
-| 页面 502 / 提示连不上上游 | DSH 没在跑。代理只管转发，DSH 关了它也没辙 |
+| 页面 502 / 提示连不上上游 | DSH 没在跑，或 DSH 升级后换了端口且新版特征响应未被识别。看 `access.log` 是否有 `upstream 切换为 …`；DSH `0.3.0+` 已适配（探测识别 `v2`、自签 `dsh-remote-*` cookie），需重启代理加载新版 |
 | 页面提示「DSH 拒绝了代理注入的会话 cookie」 | DSH 的 browser-session 密钥被轮换过。代理会自动换新 cookie，刷新重试；仍不行就重启代理 |
 | 隧道断了 | 监管器会自动重连（最多 60 秒）。彻底没救时停止 + 重新启动 |
 | 想确认隧道活着 | 服务器上 `ss -ltnp \| grep 17933` 应看到 sshd 监听 `0.0.0.0:17933` |

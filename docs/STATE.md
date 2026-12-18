@@ -1,13 +1,13 @@
 # 当前状态与待办
 
 > 这份文档回答一个问题：**「现在到哪一步了，接下来从哪继续？」**
-> 数字都是实测的，附了复现命令。最后更新：2026-11-07（DSH 桌面 `0.2.2-rc.1` nightly）。
+> 最后更新：2026-12-18（DSH 桌面 `0.3.0-rc.3`）。
 
 ## 一、一句话现状
 
 **功能已可用并已上生产路径**：手机上通过 `http://<服务器IP>:17933` 经自家中转服务器控制本机 DSH，能对话、看会话、传文件、跑命令。移动端布局已做过四轮优化（最新一轮修的是「DSH 原生抽屉与我们自造抽屉打架」：侧栏可见但整页点不动），**回归断言全绿（含 WebKit 引擎的 iPhone 冒烟）**。
 
-> ⚠️ **DSH 又换版本了（桌面 `0.2.2-rc.1` nightly，上一轮是 npm `0.1.7-alpha.2`）**：这一版 App **自己实现了响应式抽屉**（`data-sidebar-drawer` + `drawerMask` z-70 + 侧栏 z-71 + 原生汉堡 `[data-sidebar-opener]` + `inert`），和我们自造的抽屉正面冲突 —— 已修（适配层整体让位，见 [5.4](#54-dsh-版本差异与待适配) 与 [PITFALLS B23](PITFALLS.md)）。端口仍是动态（实测 7640，代理自动发现）。仍有一项待适配（工具行展开区）。
+> 🔁 **2026-12-18：DSH 升级到 `0.3.0-rc.3` 后远程曾失效，已修复。** 两个变化叠加：① Web 端口变到 `9549`；② 新版把未鉴权响应从纯文本 401 换成了「Connect to this Host」配对登录页，并把浏览器 cookie 换成 **v2 格式**（新密钥 `client-remote-connection/browser-session`、cookie 名 `dsh-remote-*`、载荷带 `deviceId/deviceKind`）。代理端口探测只认旧文案 → 找不到新端口；即使找到，旧 v1 cookie 也会被拒。现代理**同时支持 v1/v2**，按探测结果自动切换。详见 [5.4](#54-dsh-版本差异与待适配)。
 
 ## 二、验证状态
 
@@ -18,7 +18,7 @@ cd <仓库目录>     # 默认 %USERPROFILE%\.dsh\remote-web
 python tools/mobile-audit.py            # 可加 --webkit 追加真 Safari 引擎冒烟
 ```
 
-最近一次结果（桌面 `0.2.2-rc.1` nightly，原生抽屉模式）：
+最近一次结果（桌面 `0.3.0-rc.3`，原生抽屉模式）：
 
 ```
 共 59 项，失败 0 项，已知可接受 1 项        # 不含 --webkit
@@ -43,7 +43,7 @@ curl -s -o NUL -w "%{http_code} %{size_download}\n" \
      -H "Cookie: dsh-remote=$TOK" http://<服务器IP>:17933/                           # 期望 200 ~31KB
 ```
 
-最近一次：`401 / 303 / 200 (45080 字节)`。
+最近一次：`401 / 303 / 200 (57276 字节，已注入移动层)`，反代→9549、认证 v2。日期 2026-12-18。
 
 WebSocket（DSH 流式走 `/api/remote.mux`，不是 SSE）也在本地验证过：无凭证 `401`，带凭证 `101 Switching Protocols`。
 
@@ -137,7 +137,16 @@ git config core.hooksPath .githooks      # 启用钩子（每个 clone 一次）
 
 ### 5.4 DSH 版本差异与待适配
 
-**当前跑的是桌面 `0.2.2-rc.1`（nightly，Electron 打包）。** 这一版最大的变化是 **App 自己实现了响应式抽屉**，和适配层正面冲突（已修，见下表最后一行）。
+**当前跑的是桌面 `0.3.0-rc.3`（Electron 打包，2026-12-18 实测）。** 这一版**布局/抽屉与 0.2.2 一致**（审计 59 项、含 WebKit 66 项仍全过），变的是**认证与上游特征**：
+
+| 0.3.0-rc.3 的差异 | 现象 | 状态 |
+|---|---|---|
+| **Web 端口变到 `9549`**（7640 → 9549） | 代理连 3080 失败后自动探测，但探测失败（见下条）→ 手机看到「连不上上游 DSH (127.0.0.1:3080)」 | ✅ 已修：探测能识别新版 |
+| **未鉴权 `GET /` 响应改了**：不再是 401 纯文本 `dsh web authentication required`，改为 401 HTML 配对登录页「Connect to this Host」（内联脚本含 `authenticationTitle`） | 旧 `probeUpstream` 只认旧文案 → 90+ 个候选全部判否 → `upstream 探测失败：90 个候选里没有 DSH` | ✅ 已修：`probeUpstream` 返回 `'v1' \| 'v2' \| null`，两种特征都认（NEW 页 12.9KB，body 读取上限从 2048 提到 16384） |
+| **浏览器 cookie 改 v2**：新密钥 `client-remote-connection/browser-session`；名 `dsh-remote-<b64url(sha256(origin))>`；值 `v2.<b64url(json)>.<hmac>`，载荷 `{version:2, authority:origin, issuedAt, expiresAt, deviceId, deviceKind}`；`origin` 是带 scheme 的 `http://host:port`；DSH 校验 `expiresAt-issuedAt ≤ cookieMaxAgeDays`（默认 30）且 `issuedAt ≤ now` | 旧 v1 cookie（`dsh-auth-*`）被拒 401 | ✅ 已修：`readSecrets()` 同时读两代密钥；`mintV2Cookie()` 按新格式签发（`issuedAt = now - 2000` 留时钟余量）；`currentDshCookie()` 按探测到的 `authStyle` 选用 v1/v2。实测直接打 9549：无 cookie 401 → 自签 v2 200 |
+| **认证页/配对流程**（扫码、设备授权）是 DSH 新 UI 的事 | 代理走的是「已鉴权 owner 浏览器 cookie」路线，不经过配对页 | ✅ 不影响手机访问 |
+
+**上一轮记录（0.2.2-rc.1）：**
 
 DSH 从 Electron 打包版切到 **npm 安装的 `0.1.7-alpha.2`** 后，实测到的差异（都已复查）：
 
@@ -215,8 +224,8 @@ DSH 从 Electron 打包版切到 **npm 安装的 `0.1.7-alpha.2`** 后，实测�
 | 端口放行 | firewalld + **云安全组**（两层都要放行；安全组 SSH 改不了） |
 | sshd | 需要 `GatewayPorts clientspecified`（否则 `-R` 只绑到 127.0.0.1） |
 | 云安全组实际放行 | 以自己服务器为准（本项目默认用 `17933/tcp`） |
-| DSH GUI 端口 | **动态**（实测重启后 `19387` → `3080` → `7640`）。代理自动发现，配置里的 `upstream` 只是候选提示 |
-| DSH 版本 | **桌面 `0.2.2-rc.1`（nightly，Electron 打包）**；上一轮是 npm `0.1.7-alpha.2`。0.2.2 起 App 自带响应式抽屉（见 [5.4](#54-dsh-版本差异与待适配)） |
+| DSH GUI 端口 | **动态**（实测 `19387` → `3080` → `7640` → `9549`）。代理自动发现，配置里的 `upstream` 只是候选提示 |
+| DSH 版本 | **桌面 `0.3.0-rc.3`（Electron 打包，2026-12-18）**；之前依次是 `0.2.2-rc.1`、npm `0.1.7-alpha.2`。0.2.2 起 App 自带响应式抽屉；0.3.0 起浏览器认证改 v2（见 [5.4](#54-dsh-版本差异与待适配)） |
 | mux 心跳 | Host `websocketHeartbeatIntervalMs` 默认 2000ms、`MAX_MISSED_HEARTBEATS=2`（停顿 4s 即断）。本机已在 profile patch 里调到 **10000ms**（需重启 DSH 生效，见 [5.6](#56-连接稳定性连接中断正在重试)） |
 | 代理监听 | `127.0.0.1:19390`（固定） |
 | 隧道 | `本机 19390 → 服务器 0.0.0.0:17933` |
@@ -231,8 +240,10 @@ DSH 从 Electron 打包版切到 **npm 安装的 `0.1.7-alpha.2`** 后，实测�
 DSH 启动时**硬拒绝** `0.0.0.0`（理由：会把 RCE 暴露到网络），`/api` 还有 Host/Origin 栅栏防 DNS rebinding。代理不绕过这些设计，而是把 Host/Origin 规范成 loopback 权威，**对外鉴权由代理承担**。
 
 **D2. 自行签发 DSH cookie，而不是用 `dsh web` 打印的 token。**
-那个 token 是**进程级**的，每次重启 DSH 都变，做不了手机书签。DSH 的浏览器会话 cookie 用 `.credentials.yaml` 里**持久化**的签名密钥，代理读它自签 cookie，因此对手机而言令牌长期稳定（29 天）。
-👉 代价：格式是复刻 DSH 内部实现（`v1.<b64url(json)>.<b64url(hmac)>`）。若 DSH 改了格式，代理会收到上游 401 —— 已有自动重读密钥 + 明确诊断页兜底。
+那个 token 是**进程级**的，每次重启 DSH 都变，做不了手机书签。DSH 的浏览器会话 cookie 用 `.credentials.yaml` 里**持久化**的签名密钥，代理读它自签 cookie，因此对手机而言令牌长期稳定（29 天）。代理**同时支持两代格式**，由探测结果 `upstreamState.authStyle` 自动选择：
+- v1（DSH ≤ 0.2.x）：密钥 `client-connection/browser-session`；名 `dsh-auth-<b64url(sha256(authority))>`；值 `v1.<b64url(json)>.<hmac>`；载荷 `{version:1, authority:"host:port", issuedAt, expiresAt}`。
+- v2（DSH 0.3.0+）：密钥 `client-remote-connection/browser-session`；名 `dsh-remote-<b64url(sha256(origin))>`；值 `v2.<b64url(json)>.<hmac(secret, "v2."+body)>`；载荷 `{version:2, authority:"http://host:port", issuedAt:issuedAt-2000, expiresAt, deviceId:uuid, deviceKind:"browser"}`。DSH 首次使用会把该 deviceId 记入 `client-remote-connection/device-credentials-<sha256(realm)>` 日志；同一进程复用同一个 `deviceId`。
+👉 代价：格式是复刻 DSH 内部实现，**跨大版本会变**（0.3.0 就同时改了特征响应和 cookie 格式，旧的探测认不出、旧 cookie 被拒）。上游 401 时有自动重读密钥 + 明确诊断页兜底。
 
 **D3. 适配层注入代理层，而不是改 DSH 源码。**
 见 [MOBILE.md 第一节](MOBILE.md)。
@@ -244,7 +255,7 @@ DSH 启动时**硬拒绝** `0.0.0.0`（理由：会把 RCE 暴露到网络），
 `Get-CimInstance` 在受限环境下会「拒绝访问」静默失败；而且按命令行匹配会把自己也匹配进去（[PITFALLS A5](PITFALLS.md)）。
 
 **D6. 上游端口动态发现，而不是写死在配置里。**
-DSH 的 Web 端口**每次重启都可能变**（实测 `19387` → `3080`），写死的话 DSH 每重启一次远程入口就 502 一次。代理启动时先试配置/`DSH_WEB_URL`，不通就扫本机 LISTEN 端口 + 常见端口，用 DSH 的特征响应（`401` + `dsh web authentication required`）认出来，并**并发探测**（串行要 6 秒以上）。
+DSH 的 Web 端口**每次重启都可能变**（实测 `19387` → `3080` → `7640` → `9549`），写死的话 DSH 每重启一次远程入口就 502 一次。代理启动时先试配置/`DSH_WEB_URL`，不通就扫本机 LISTEN 端口 + 常见端口，用 DSH 的未鉴权特征响应认出来（`401` + 旧文案 `dsh web authentication required` 或新版登录页里的 `authenticationTitle`），并**并发探测**（串行要 6 秒以上）。探测同时返回认证版本 `v1`/`v2`，供 cookie 签发使用。
 👉 代价：多了一次本机端口探测（约 0.8 秒，只在启动或连接失败时发生）。端口变化时会自动重签 cookie（cookie 名与内容都绑定 authority）。
 
 **D7. 代理与隧道必须是独立进程，不能挂在 DSH 下面。**

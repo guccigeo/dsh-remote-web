@@ -27,10 +27,18 @@ cmd.exe 用 OEM 代码页（中文 Windows = GBK）读 `.bat`，UTF-8 中文乱�
 **A6. 隧道端口和 firewalld 都对了，仍可能不通。**
 → 用**同机同客户端对照法**：拿一个已知可用的端口做参照，通/不通一比就知道是不是安全组。
 
-**A7. DSH 的 Web 端口是动态的，别写死。**
-实测重启 DSH 后从 `19387` 变成 `3080` —— 写死配置的话，DSH 每重启一次远程入口就 502 一次，而且现象很像「代理坏了」。
-→ 用**特征响应**把它认出来：DSH Web 对未鉴权的 `GET /` 固定回 `401` + 文案 `dsh web authentication required`。扫本机 LISTEN 端口逐个探一下即可；**并发探测**（串行 20 多个候选要 6 秒以上）。
-→ 端口变了必须**重签 cookie**：DSH 的 cookie 名与内容都绑定 authority（`dsh-auth-<sha256(authority)>` + body 里的 `authority`）。
+**A7. DSH 的 Web 端口是动态的，别写死；而且「特征响应」本身会随大版本变。**
+实测重启 DSH 后端口一路变：`19387` → `3080` → `7640` → `9549`。写死配置的话 DSH 每重启一次远程入口就 502 一次，现象很像「代理坏了」。
+→ 用**未鉴权特征响应**把端口认出来（扫本机 LISTEN + 常见端口，**并发探测**；串行 20 多个候选要 6 秒以上）：旧版（≤0.2.x）是 `401` + 纯文本 `dsh web authentication required`；`0.3.0+` 改成 `401` + HTML 配对登录页（内联脚本含 `authenticationTitle` / 「Connect to this Host」）。`probeUpstream` 必须两种都认，并返回认证版本 `v1`/`v2`。
+→ 端口变了必须**重签 cookie**：两代 cookie 名与内容都绑定 authority；`0.3.0+` 还换了**密钥名**（`client-remote-connection/browser-session`）和整份 cookie 格式（见 [STATE D2](STATE.md)）。
+
+**A10. DSH 大版本升级会同时改「特征响应 + 认证格式」——只改一处不够。**
+`0.3.0-rc.3` 升级后远程全挂：手机显示「连不上上游 DSH (127.0.0.1:3080)」。排查：代理/隧道活着、DSH 在 `9549`；代理日志 `upstream 探测失败：90 个候选里没有 DSH`。两个原因叠加：
+1. 新 401 响应是 12.9KB 的「Connect to this Host」登录页 → 旧代码 `body.length<2048` 截断且只认旧文案，探测永远失败；
+2. 即使端口找对，旧 v1 cookie（`client-connection` 密钥 + `dsh-auth-*`）也被新 `RemoteBrowserAuth` 拒；新格式用 `client-remote-connection` 密钥，cookie 名 `dsh-remote-<b64url(sha256("http://host:port"))>`，值 `v2.<b64url(json)>.<hmac("v2."+body)>`，载荷含 `deviceId`（uuid）/`deviceKind`（`browser`），且 DSH 校验 `expiresAt-issuedAt ≤ cookieMaxAgeDays`（默认 30）、`issuedAt ≤ now`。
+→ 自签 `issuedAt = now - 2000ms` 留时钟缓存余量（第一次探针就栽在 `issuedAt > Date.now()`）。
+→ 正确做法：探测返回认证版本 → `setUpstream` 同时切 `authority` 与 `authStyle` 并作废缓存 cookie → `currentDshCookie` 按版本走 `mintV1Cookie`/`mintV2Cookie`。**两代同时保留**，老版本继续可用。
+→ 升级 DSH 后先看代理日志里的 `upstream 切换为 … [认证 v2]` 与 `minted DSH session cookie [v2]` 是否出现。
 
 **A8. 从 DSH 终端里启动的代理/隧道，会随 DSH 重启被连带杀掉。**
 它们是 DSH 的子进程，DSH 一重启整棵进程树就没了。实测踩过：重启 DSH 后 17933 的隧道消失，服务器上 `ss -ltn` 查不到监听（公网表现为**连接被拒绝**，区别于超时=安全组/VPN），而机器上还活着的那个 ssh 是**另一个服务的**隧道（转发的是别的端口）。

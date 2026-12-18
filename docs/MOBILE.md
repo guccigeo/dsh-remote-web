@@ -190,6 +190,7 @@ python tools/mobile-audit.py --keep-open        # 保留浏览器调试
 | 旧版 Electron（`ONzo8q_*`） | 桌面布局 | 靠 grid 轨道占宽 | **我们造抽屉**（轨道归零 + absolute 浮层 + 自注入遮罩/汉堡） |
 | npm `0.1.7-alpha.2`（`pI_x6G_*`） | 桌面布局 | 同 | 同上 |
 | 桌面 `0.2.2-rc.1`（`mP3x-q_*`，nightly） | **自带响应式抽屉** | `viewport<768` 时 App 自己切抽屉（`data-sidebar-drawer` + `drawerMask` z-70 + 侧栏 z-71 + `shell.leading` 里的原生汉堡 + `inert`） | **让位**：不造抽屉、不注入遮罩/汉堡，只把原生汉堡从 28px 补到 36px |
+| 桌面 `0.3.0-rc.3`（2026-12-18） | **布局/抽屉与 0.2.2 一致** | 同 0.2.2 | 同 0.2.2（审计 59 项 / 含 WebKit 66 项全过）。此版改动在**认证与上游特征**（端口 `9549`、401 变配对登录页、cookie v2），属代理层，见 [STATE 5.4](STATE.md) 与 [PITFALLS A10](PITFALLS.md) |
 
 `0.2.2-rc.1` 独有的差异（其余与 0.1.7 相同）：
 

@@ -25,7 +25,7 @@
 import { createServer, request as httpRequest } from 'node:http'
 import { connect as netConnect } from 'node:net'
 import { readFileSync, appendFileSync, existsSync, statSync } from 'node:fs'
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -66,7 +66,12 @@ if (cookieDays > 30) throw new Error('remote.config.json: cookieDays 不能超�
  *   2. 首选连不上：扫本机处于 LISTEN 的端口 + 常见端口，用 DSH 的特征响应把它认出来；
  *   3. 端口一旦变化就切过去 —— cookie 名与内容都绑定 authority，所以会自动重签。
  */
-const DSH_SIGNATURE = 'dsh web authentication required'
+// 未鉴权的 GET / 特征响应（用来认出哪个 loopback 端口是 DSH）：
+//   v1（≤ 0.2.x）：401 纯文本 "dsh web authentication required"
+//   v2（0.3.0+）：401 HTML 登录页「Connect to this Host」，脚本里带 authenticationTitle
+// 认证方式也跟着版本变了，见下方「DSH 浏览器会话 cookie 签发」。
+const DSH_SIGNATURE_V1 = 'dsh web authentication required'
+const DSH_SIGNATURE_V2 = 'authenticationTitle'
 
 function normalizeHostPort(value) {
   if (typeof value !== 'string' || value.trim() === '') return null
@@ -84,16 +89,17 @@ function preferredUpstream() {
 let upstreamState = (() => {
   const first = preferredUpstream() ?? '127.0.0.1:19387'
   const [host, port] = first.split(':')
-  return { host, port, authority: first, origin: `http://${first}` }
+  return { host, port, authority: first, origin: `http://${first}`, authStyle: null }
 })()
 
-/** 切换上游。返回是否真的变了（变了就要重签 cookie，见 currentDshCookie）。 */
-function setUpstream(hostPort, why) {
+/** 切换上游（以及它的认证格式）。返回是否真的变了（变了就要重签 cookie）。 */
+function setUpstream(hostPort, why, authStyle) {
   const [host, port] = hostPort.split(':')
   const authority = `${host}:${port}`
-  if (upstreamState.authority === authority) return false
-  upstreamState = { host, port, authority, origin: `http://${authority}` }
-  log(`upstream 切换为 ${authority}${why ? `（${why}）` : ''}`)
+  if (upstreamState.authority === authority && (authStyle === undefined || upstreamState.authStyle === authStyle)) return false
+  upstreamState = { host, port, authority, origin: `http://${authority}`, authStyle: authStyle ?? upstreamState.authStyle }
+  dshCookie = null // authority 或认证格式变了，缓存的 cookie 作废
+  log(`upstream 切换为 ${authority}${why ? `（${why}）` : ''}${upstreamState.authStyle ? ` [认证 ${upstreamState.authStyle}]` : ''}`)
   return true
 }
 
@@ -132,7 +138,10 @@ function upstreamCandidates() {
   return out
 }
 
-/** 探测 host:port 是不是 DSH 的 Web 服务：GET / 应回 401 且带 DSH 那句固定文案。 */
+/**
+ * 探测 host:port 是不是 DSH 的 Web 服务。是则返回认证版本（'v1' | 'v2'），否则 null。
+ * 两个版本的未鉴权特征响应不同（见 DSH_SIGNATURE_V1/V2）。
+ */
 function probeUpstream(hostPort, timeoutMs = 800) {
   return new Promise((resolve) => {
     const [host, port] = hostPort.split(':')
@@ -142,16 +151,22 @@ function probeUpstream(hostPort, timeoutMs = 800) {
         let body = ''
         res.setEncoding('utf8')
         res.on('data', (chunk) => {
-          if (body.length < 2048) body += chunk
+          // v2 的登录页有十几 KB，特征串在 <title> / 内联脚本较前处；多收一点
+          if (body.length < 16384) body += chunk
         })
-        res.on('end', () => resolve(res.statusCode === 401 && body.includes(DSH_SIGNATURE)))
+        res.on('end', () => {
+          if (res.statusCode !== 401) return resolve(null)
+          if (body.includes(DSH_SIGNATURE_V1)) return resolve('v1')
+          if (body.includes(DSH_SIGNATURE_V2)) return resolve('v2')
+          resolve(null)
+        })
       }
     )
     req.on('timeout', () => {
       req.destroy()
-      resolve(false)
+      resolve(null)
     })
-    req.on('error', () => resolve(false))
+    req.on('error', () => resolve(null))
     req.end()
   })
 }
@@ -166,14 +181,17 @@ async function discoverUpstream(why) {
   const candidates = upstreamCandidates()
   // 并发探测（串行时 20+ 个候选要 6 秒以上，DSH 重启后第一次访问会干等）
   const results = await Promise.all(candidates.map((candidate) => probeUpstream(candidate)))
-  const hit = candidates.find((candidate, index) => results[index] === true)
-  if (hit === undefined) {
+  const hitIndex = results.findIndex((style) => style !== null)
+  if (hitIndex === -1) {
     log(`upstream 探测失败：${candidates.length} 个候选里没有 DSH（${why}）`)
     return false
   }
-  if (!setUpstream(hit, why)) log(`upstream 确认仍是 ${hit}（${why}）`)
+  const hit = candidates[hitIndex]
+  const style = results[hitIndex]
+  if (!setUpstream(hit, why, style)) log(`upstream 确认仍是 ${hit} [认证 ${style}]（${why}）`)
   return true
 }
+let dshCookie = null // { header, expiresAt, authority, style }
 const COOKIE_MAX_AGE_SECONDS = Math.round(cookieDays * 86400)
 const LOG_PATH = join(HERE, accessLog)
 
@@ -239,26 +257,48 @@ function serveMobileAsset(res, pathname) {
   res.end(body)
 }
 
-// ── DSH 浏览器会话 cookie 签发 ──────────────────────────────────────────────
-// 复刻 @deepseek-ai/dsh-client-connection 的 browser-auth 格式：
+// ── DSH 浏览器会话 cookie 签发（兼容两代认证格式）──────────────────────────────
+// 已逆向核对两代实现：
+//
+// v1（DSH ≤ 0.2.x，client-connection/browser-session 密钥）：
 //   cookie 名 = "dsh-auth-" + base64url(sha256(authority))
 //   cookie 值 = "v1." + base64url(JSON) + "." + base64url(hmacSha256(secret, body))
 //   body     = { version:1, authority, issuedAt, expiresAt }
+//
+// v2（DSH 0.3.0+，client-remote-connection/browser-session 密钥）：
+//   cookie 名 = "dsh-remote-" + base64url(sha256(authority))，authority = "http://host:port"（origin）
+//   cookie 值 = "v2." + base64url(JSON) + "." + base64url(hmacSha256(secret, "v2." + body))
+//   body     = { version:2, authority, issuedAt, expiresAt, deviceId(uuid), deviceKind:"browser" }
+//   DSH 校验 expiresAt-issuedAt ≤ cookieMaxAgeDays（默认 30 天），并会在首次使用时把该
+//   deviceId 记进 client-remote-connection/device-credentials-* 日志。
+//
+// 用哪个版本由端口探测结果（upstreamState.authStyle）决定，不写死。
 const b64url = (buf) => Buffer.from(buf).toString('base64').replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/u, '')
 
-function readSessionSecret() {
+/**
+ * 从 ~/.dsh/.credentials.yaml 读两代 browser-session 密钥。缺哪个返回哪个为 null
+ * （老版本只有 v1、新版本两者都会留在文件里，所以不能按存在与否判断认证版本）。
+ */
+function readSecrets() {
   const file = join(dshHome, '.credentials.yaml')
   if (!existsSync(file)) throw new Error(`找不到 DSH 凭证文件：${file}（DSH 至少要启动过一次）`)
   const yaml = readFileSync(file, 'utf8')
-  const m = /client-connection\/browser-session:[\s\S]*?\bsecret:\s*([A-Za-z0-9_-]+)/u.exec(yaml)
-  if (m === null) throw new Error(`${file} 里没有 client-connection/browser-session.secret`)
-  const secret = Buffer.from(m[1].replaceAll('-', '+').replaceAll('_', '/'), 'base64')
-  if (secret.byteLength !== 32) throw new Error(`browser-session secret 应为 32 字节，实际 ${secret.byteLength}`)
-  return { secret, raw: m[1] }
+  const grab = (key) => {
+    const escaped = key.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+    // 只在该记录标题之后的 400 字符窗口里找 secret，避免跨记录误匹配
+    const m = new RegExp(`${escaped}:[\\s\\S]{0,400}?\\bsecret:\\s*([A-Za-z0-9_-]+)`, 'u').exec(yaml)
+    if (m === null) return null
+    const secret = Buffer.from(m[1].replaceAll('-', '+').replaceAll('_', '/'), 'base64')
+    if (secret.byteLength !== 32) throw new Error(`${key}.secret 应为 32 字节，实际 ${secret.byteLength}`)
+    return { secret, raw: m[1] }
+  }
+  return {
+    v1: grab('client-connection/browser-session'),
+    v2: grab('client-remote-connection/browser-session')
+  }
 }
 
-let session = readSessionSecret()
-let dshCookie = null // { header, expiresAt }
+let secrets = readSecrets()
 
 /**
  * 上游回 401 说明我们签的 cookie 已失效（通常是 DSH 的 browser-session 密钥被轮换）。
@@ -267,29 +307,74 @@ let dshCookie = null // { header, expiresAt }
 function refreshSession() {
   dshCookie = null
   try {
-    const before = session.raw
-    session = readSessionSecret()
-    return session.raw === before ? 'secret unchanged, cookie re-minted' : 'secret changed, cookie re-minted'
+    const before = `${secrets.v1?.raw ?? ''}|${secrets.v2?.raw ?? ''}`
+    secrets = readSecrets()
+    return `${before === `${secrets.v1?.raw ?? ''}|${secrets.v2?.raw ?? ''}` ? 'secret unchanged' : 'secret changed'}, cookie re-minted`
   } catch (error) {
     return `could not re-read secret: ${error.message}`
   }
 }
 
-/** 签发（或复用）上游要用的 DSH cookie。剩余寿命 < 5 天、或上游 authority 变了就重签。 */
+/** 本代理由此端口/格式签发的设备 id。同一进程内复用，避免每次重签都在 DSH 里新增一条设备记录。 */
+const proxyDeviceId = randomUUID()
+
+function mintV1Cookie(authority, now, lifetimeMs) {
+  const secret = secrets.v1.secret
+  const issuedAt = now
+  const expiresAt = issuedAt + lifetimeMs
+  const name = 'dsh-auth-' + b64url(createHash('sha256').update(authority).digest())
+  const body = b64url(Buffer.from(JSON.stringify({ version: 1, authority, issuedAt, expiresAt }), 'utf8'))
+  const sig = b64url(createHmac('sha256', secret).update(body).digest())
+  return { header: `${name}=v1.${body}.${sig}`, expiresAt, authority, style: 'v1' }
+}
+
+function mintV2Cookie(authority, now, lifetimeMs) {
+  const secret = secrets.v2.secret
+  // issuedAt 往前留 2 秒：DSH 用 `payload.issuedAt > Date.now()` 判无效，而两边的
+  // 时钟缓存粒度不同（实测 Python 真实时钟比 Node 缓存时钟快几毫秒时会被拒）。
+  const issuedAt = now - 2000
+  const expiresAt = issuedAt + lifetimeMs
+  const origin = `http://${authority}`
+  const payload = {
+    version: 2,
+    authority: origin,
+    issuedAt,
+    expiresAt,
+    deviceId: proxyDeviceId,
+    deviceKind: 'browser'
+  }
+  const body = b64url(Buffer.from(JSON.stringify(payload), 'utf8'))
+  const signed = `v2.${body}`
+  const sig = b64url(createHmac('sha256', secret).update(signed).digest())
+  const name = 'dsh-remote-' + b64url(createHash('sha256').update(origin).digest())
+  return { header: `${name}=v2.${body}.${sig}`, expiresAt, authority, style: 'v2' }
+}
+
+/** 签发（或复用）上游要用的 DSH cookie。剩余寿命 < 5 天、或上游 authority / 认证格式变了就重签。 */
 function currentDshCookie() {
   const now = Date.now()
   const authority = upstreamState.authority
-  if (dshCookie !== null && dshCookie.authority === authority && dshCookie.expiresAt - now > 5 * 86400_000) {
+  // 探测还没给出格式时：文件里有 v2 密钥就是新版 DSH，否则按老版 v1
+  const style = upstreamState.authStyle ?? (secrets.v2 !== null ? 'v2' : 'v1')
+  if (
+    dshCookie !== null &&
+    dshCookie.authority === authority &&
+    dshCookie.style === style &&
+    dshCookie.expiresAt - now > 5 * 86400_000
+  ) {
     return dshCookie.header
   }
-  const issuedAt = now
-  const expiresAt = issuedAt + cookieDays * 86400_000
-  // cookie 名与 body 都绑定 authority —— 上游端口一变就必须重签，否则 DSH 会拒
-  const name = 'dsh-auth-' + b64url(createHash('sha256').update(authority).digest())
-  const body = b64url(Buffer.from(JSON.stringify({ version: 1, authority, issuedAt, expiresAt }), 'utf8'))
-  const sig = b64url(createHmac('sha256', session.secret).update(body).digest())
-  dshCookie = { header: `${name}=v1.${body}.${sig}`, expiresAt, authority }
-  log(`minted DSH session cookie for ${authority}, valid ${cookieDays}d`)
+  const lifetimeMs = cookieDays * 86400_000
+  let minted
+  if (style === 'v2') {
+    if (secrets.v2 === null) throw new Error(`${join(dshHome, '.credentials.yaml')} 里没有 client-remote-connection/browser-session.secret（DSH 0.3+ 需要先启动过一次）`)
+    minted = mintV2Cookie(authority, now, lifetimeMs)
+  } else {
+    if (secrets.v1 === null) throw new Error(`${join(dshHome, '.credentials.yaml')} 里没有 client-connection/browser-session.secret`)
+    minted = mintV1Cookie(authority, now, lifetimeMs)
+  }
+  dshCookie = minted
+  log(`minted DSH session cookie [${minted.style}] for ${authority}, valid ${cookieDays}d`)
   return dshCookie.header
 }
 
@@ -569,11 +654,17 @@ server.listen(listenPort, listenHost, async () => {
   if (publicBaseUrl !== '') log(`public entry (via tunnel): ${publicBaseUrl}/?token=<token>`)
   // 首选上游探一下：DSH 的端口是动态的，过期了就在这里换掉（否则第一次访问会 502）
   const preferred = upstreamState.authority
-  if (await probeUpstream(preferred)) {
-    log(`upstream 可用：${preferred}`)
+  const preferredStyle = await probeUpstream(preferred)
+  if (preferredStyle !== null) {
+    setUpstream(preferred, null, preferredStyle)
+    log(`upstream 可用：${preferred} [认证 ${preferredStyle}]`)
   } else {
     log(`upstream ${preferred} 不可用，开始探测 DSH 的真实端口…`)
     await discoverUpstream('启动时首选上游不可用')
   }
-  currentDshCookie() // 用最终确定的 authority 签发一次，早点暴露配置错误
+  try {
+    currentDshCookie() // 用最终确定的 authority 签发一次，早点暴露配置错误
+  } catch (error) {
+    log(`cookie 预签失败（DSH 起来后会自动重试）：${error.message}`)
+  }
 })
